@@ -46,6 +46,16 @@ func findPowerShell() (string, error) {
 	return filepath.Abs(path)
 }
 
+// The pseudoconsole duplicates its pipe endpoints itself. Unlike os.Pipe on
+// Windows, these handles are not inheritable by unrelated children.
+func newConsolePipe() (*os.File, *os.File, error) {
+	var read, write windows.Handle
+	if err := windows.CreatePipe(&read, &write, nil, 0); err != nil {
+		return nil, nil, err
+	}
+	return os.NewFile(uintptr(read), "conpty-read"), os.NewFile(uintptr(write), "conpty-write"), nil
+}
+
 func startWorkerProcess(params StartParams, stdout, stderr *os.File) (*workerProcess, error) {
 	shell, err := findPowerShell()
 	if err != nil {
@@ -58,7 +68,11 @@ func startWorkerProcess(params StartParams, stdout, stderr *os.File) (*workerPro
 	args = append(args, "-ExecutionPolicy", "Bypass", "-Command", params.Command)
 	home, _ := os.UserHomeDir()
 	o := winproc.Options{Path: shell, Args: args, Dir: params.Cwd, Env: childenv.List(childenv.Merge(params.Env, home))}
-	in, stdin, err := os.Pipe()
+	makePipe := os.Pipe
+	if params.PTY {
+		makePipe = newConsolePipe
+	}
+	in, stdin, err := makePipe()
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +81,7 @@ func startWorkerProcess(params StartParams, stdout, stderr *os.File) (*workerPro
 	var output *os.File
 	if params.PTY {
 		var out *os.File
-		output, out, err = os.Pipe()
+		output, out, err = newConsolePipe()
 		if err != nil {
 			stdin.Close()
 			return nil, err

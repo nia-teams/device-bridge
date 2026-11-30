@@ -64,6 +64,10 @@ func Start(o Options) (*Process, error) {
 	inherit := o.Console == 0
 	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_SUSPENDED | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NEW_PROCESS_GROUP)
 	if !inherit {
+		// Windows may duplicate the parent's redirected standard handles even
+		// with bInheritHandles=false. Explicitly request zero handles so the
+		// attached pseudoconsole supplies all three. See microsoft/terminal#15814.
+		info.Flags |= windows.STARTF_USESTDHANDLES
 		// For this attribute lpValue is the HPCON itself, not its address.
 		if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, unsafe.Pointer(uintptr(o.Console)), unsafe.Sizeof(o.Console)); err != nil {
 			return nil, err
