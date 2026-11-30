@@ -1,0 +1,37 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.4'
+      - run: go test -count=1 ./...
+
+  cross-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.4'
+      - name: Verify Windows and macOS binaries and Windows amd64 test binaries
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p dist/windows-amd64-tests
+          GOOS=windows GOARCH=amd64 go build -trimpath -o dist/device-bridge-amd64.exe .
+          GOOS=windows GOARCH=arm64 go build -trimpath -o dist/device-bridge-arm64.exe .
+          GOOS=darwin GOARCH=arm64 go build -trimpath -o dist/device-bridge-darwin-arm64 .
+          GOOS=windows GOARCH=amd64 go test -c -o dist/windows-amd64-tests/ ./...

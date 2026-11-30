@@ -1,0 +1,6 @@
+*.exe
+*.test
+*.out
+/coverage.*
+/dist/
+/device-bridge
