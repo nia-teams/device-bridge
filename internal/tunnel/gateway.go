@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,30 +34,31 @@ type streamState struct {
 	ID          string
 	Kind        string
 	OperationID string
-	Path        string
-	File        *os.File
+	Reader      io.ReadCloser
 	Offset      int64
 	Sequence    int64
 	Credit      int64
 	Fin         bool
 	mu          sync.Mutex
 	cond        *sync.Cond
+	closeOnce   sync.Once
 }
 
 type transport struct {
-	ctx              context.Context
-	ws               *websocket.Conn
-	runtime          *bridgeruntime.Runtime
-	generation       string
-	writeMu          sync.Mutex
-	streamsMu        sync.Mutex
-	streams          map[string]*streamState
-	lastAck          atomic.Int64
-	heartbeatAckCh   chan struct{}
-	faultCh          chan error
-	faultOnce        sync.Once
-	cancel           context.CancelFunc
-	lastHeartbeatAck atomic.Int64
+	ctx                context.Context
+	ws                 *websocket.Conn
+	runtime            *bridgeruntime.Runtime
+	generation         string
+	writeMu            sync.Mutex
+	streamsMu          sync.Mutex
+	streams            map[string]*streamState
+	streamedRPCResults bool
+	lastAck            atomic.Int64
+	heartbeatAckCh     chan struct{}
+	faultCh            chan error
+	faultOnce          sync.Once
+	cancel             context.CancelFunc
+	lastHeartbeatAck   atomic.Int64
 }
 
 // RunGateway maintains one native protocol-v2 reverse WSS. Process and file
@@ -87,6 +89,7 @@ func RunGateway(ctx context.Context, cfg GatewayConfig, local *bridgeruntime.Run
 		return fmt.Errorf("unexpected gateway hello response: %s v%d", hello.Type, hello.ProtocolVersion)
 	}
 	t.generation = hello.ConnectionGeneration
+	t.streamedRPCResults = hello.Capabilities != nil && hello.Capabilities.RPC != nil && hello.Capabilities.RPC.StreamedResult
 	if cfg.OnConnected != nil {
 		if err = cfg.OnConnected(t.generation); err != nil {
 			return fmt.Errorf("publish connected state: %w", err)
@@ -158,35 +161,80 @@ func RunGateway(ctx context.Context, cfg GatewayConfig, local *bridgeruntime.Run
 	}
 }
 
+const (
+	inlineRPCFrameBytes = 256 * 1024
+	legacyRPCFrameBytes = 512 * 1024
+	defaultRPCTimeout   = 30 * time.Second
+	streamIdleTimeout   = 60 * time.Second
+)
+
 func (t *transport) handleRequest(frame Frame) {
+	timeout := defaultRPCTimeout
+	if frame.TimeoutMS > 0 {
+		timeout = time.Duration(frame.TimeoutMS) * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(t.ctx, timeout)
+	response := Frame{ProtocolVersion: ProtocolVersion, Type: "response", ConnectionGeneration: t.generation, RequestID: frame.RequestID, OperationID: frame.OperationID}
 	var result any
-	var rpcErr *bridgeruntime.RPCError
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			rpcErr = &bridgeruntime.RPCError{Code: "internal_error", Message: fmt.Sprint(recovered), Retryable: false}
+			response.Error = &ProtocolError{Code: "internal_error", Message: fmt.Sprint(recovered)}
 		}
-		response := Frame{ProtocolVersion: ProtocolVersion, Type: "response", ConnectionGeneration: t.generation, RequestID: frame.RequestID, OperationID: frame.OperationID, OK: rpcErr == nil, Result: result}
-		if rpcErr != nil {
-			response.Error = &ProtocolError{Code: rpcErr.Code, Message: rpcErr.Message, Retryable: rpcErr.Retryable, Details: rpcErr.Details}
+		streamed, err := t.sendRPCResponse(ctx, cancel, response, result)
+		if !streamed {
+			cancel()
 		}
-		_ = t.send(response)
+		if err != nil && t.ctx.Err() == nil {
+			t.signalFault(fmt.Errorf("write RPC response: %w", err))
+		}
 	}()
-	requestCtx := t.ctx
-	var cancel context.CancelFunc
-	if frame.TimeoutMS > 0 {
-		requestCtx, cancel = context.WithTimeout(t.ctx, time.Duration(frame.TimeoutMS)*time.Millisecond)
-		defer cancel()
+	var rpcErr *bridgeruntime.RPCError
+	result, rpcErr = t.runtime.Handle(ctx, frame.Method, frame.OperationID, frame.Params, t)
+	if rpcErr != nil {
+		response.Error = &ProtocolError{Code: rpcErr.Code, Message: rpcErr.Message, Retryable: rpcErr.Retryable, Details: rpcErr.Details}
 	}
-	result, rpcErr = t.runtime.Handle(requestCtx, frame.Method, frame.OperationID, frame.Params, t)
-	if rpcErr == nil && (frame.Method == "process.wait" || frame.Method == "process.inspect") {
-		if response, ok := result.(map[string]any); ok {
-			if state, _ := response["state"].(string); state == "exited" {
-				stdout, stderr := t.runtime.Logs(frame.OperationID)
-				response["stdout"] = stdout
-				response["stderr"] = stderr
-			}
+}
+
+// sendRPCResponse returns whether ownership of cancel moved to a result stream.
+func (t *transport) sendRPCResponse(ctx context.Context, cancel context.CancelFunc, response Frame, result any) (bool, error) {
+	limit := legacyRPCFrameBytes
+	if t.streamedRPCResults {
+		limit = inlineRPCFrameBytes
+	}
+	response.OK = response.Error == nil
+	var payload []byte
+	if response.OK && result != nil {
+		var err error
+		payload, err = json.Marshal(result)
+		if err != nil {
+			response.OK = false
+			response.Error = &ProtocolError{Code: "internal_error", Message: "could not encode RPC result"}
 		}
 	}
+	if len(payload) <= limit {
+		if len(payload) > 0 {
+			response.Result = json.RawMessage(payload)
+		}
+		if encoded, err := json.Marshal(response); err == nil && len(encoded) <= limit {
+			return false, t.write(websocket.MessageText, encoded)
+		}
+	}
+	if response.OK && t.streamedRPCResults && len(payload) > 0 && len(payload) <= bridgeruntime.MaxRPCResultBytes && ctx.Err() == nil {
+		// Request IDs are unique within the generation; namespace them away from file streams.
+		id := "rpc_" + response.RequestID
+		state := t.openReader(ctx, id, io.NopCloser(bytes.NewReader(payload)), 0, int64(len(payload)), cancel)
+		response.Result = nil
+		response.ResultStream = &ResultStream{StreamID: id, ByteLength: len(payload)}
+		err := t.send(response)
+		if err != nil {
+			t.stopStream(state)
+		}
+		return true, err
+	}
+	response.OK = false
+	response.Result = nil
+	response.Error = &ProtocolError{Code: "resource_exhausted", Message: "RPC response exceeds the supported size"}
+	return false, t.send(response)
 }
 
 func (t *transport) OpenDownload(streamID, path string, offset, length int64) error {
@@ -198,15 +246,23 @@ func (t *transport) OpenDownload(streamID, path string, offset, length int64) er
 		file.Close()
 		return err
 	}
-	// Start downloads with no client-side credit. The server registers the
-	// NativeDeviceStream only after this RPC response returns, then sends the
-	// first stream.window. Using zero here makes that window the ready
-	// handshake and prevents small files from racing past stream registration.
-	state := &streamState{ID: streamID, Kind: "download", Path: path, File: file, Offset: offset, Credit: 0}
+	t.openReader(t.ctx, streamID, file, offset, length, nil)
+	return nil
+}
+
+func (t *transport) openReader(ctx context.Context, streamID string, reader io.ReadCloser, offset, length int64, cancel context.CancelFunc) *streamState {
+	// Both kinds of download start at zero credit: the receiver registers the
+	// stream after reading its descriptor, then the initial window opens it.
+	state := &streamState{ID: streamID, Kind: "download", Reader: reader, Offset: offset}
 	state.cond = sync.NewCond(&state.mu)
 	t.storeStream(state)
-	go t.sendFile(state, length)
-	return nil
+	go func() {
+		if cancel != nil {
+			defer cancel()
+		}
+		t.sendReader(ctx, state, length)
+	}()
+	return state
 }
 func (t *transport) OpenUpload(streamID, operationID string, offset int64) error {
 	state := &streamState{ID: streamID, Kind: "upload", OperationID: operationID, Offset: offset}
@@ -216,11 +272,12 @@ func (t *transport) OpenUpload(streamID, operationID string, offset int64) error
 }
 func (t *transport) storeStream(state *streamState) {
 	t.streamsMu.Lock()
-	if old := t.streams[state.ID]; old != nil && old.File != nil {
-		_ = old.File.Close()
-	}
+	old := t.streams[state.ID]
 	t.streams[state.ID] = state
 	t.streamsMu.Unlock()
+	if old != nil && old != state {
+		t.stopStream(old)
+	}
 }
 func (t *transport) stream(id string) *streamState {
 	t.streamsMu.Lock()
@@ -249,14 +306,27 @@ func (t *transport) resetStream(id string) {
 	if state == nil {
 		return
 	}
+	t.stopStream(state)
+}
+
+func (t *transport) stopStream(state *streamState) {
 	state.mu.Lock()
 	state.Fin = true
-	state.cond.Broadcast()
-	state.mu.Unlock()
-	if state.File != nil {
-		_ = state.File.Close()
+	if state.cond != nil {
+		state.cond.Broadcast()
 	}
+	state.mu.Unlock()
+	state.closeReader()
 }
+
+func (state *streamState) closeReader() {
+	state.closeOnce.Do(func() {
+		if state.Reader != nil {
+			_ = state.Reader.Close()
+		}
+	})
+}
+
 func (t *transport) closeUpload(id string) {
 	state := t.removeStream(id)
 	if state != nil && state.Kind == "upload" {
@@ -294,21 +364,29 @@ func (t *transport) acceptBinary(header BinaryHeader, payload []byte) error {
 	}
 	return nil
 }
-func (t *transport) sendFile(state *streamState, length int64) {
+func (t *transport) sendReader(ctx context.Context, state *streamState, length int64) {
 	defer func() {
-		if state.File != nil {
-			_ = state.File.Close()
+		state.closeReader()
+		t.streamsMu.Lock()
+		if t.streams[state.ID] == state {
+			delete(t.streams, state.ID)
 		}
-		t.removeStream(state.ID)
+		t.streamsMu.Unlock()
 	}()
+	stop := context.AfterFunc(ctx, func() { t.stopStream(state) })
+	defer stop()
 	buffer := make([]byte, 48*1024)
 	remaining := length
 	for {
 		state.mu.Lock()
-		for state.Credit <= 0 && !state.Fin {
-			state.cond.Wait()
+		if state.Credit <= 0 && !state.Fin {
+			idle := time.AfterFunc(streamIdleTimeout, func() { t.stopStream(state) })
+			for state.Credit <= 0 && !state.Fin && ctx.Err() == nil {
+				state.cond.Wait()
+			}
+			idle.Stop()
 		}
-		if state.Fin {
+		if state.Fin || ctx.Err() != nil {
 			state.mu.Unlock()
 			return
 		}
@@ -320,12 +398,18 @@ func (t *transport) sendFile(state *streamState, length int64) {
 			allowed = remaining
 		}
 		state.mu.Unlock()
-		n, err := state.File.Read(buffer[:allowed])
+		n, err := state.Reader.Read(buffer[:allowed])
 		fin := err == io.EOF || (remaining > 0 && int64(n) >= remaining)
 		// A zero-byte EOF still needs a wire frame: the server learns that the
 		// stream is complete from `fin`, not from the RPC response. Without this
 		// frame an empty file leaves the server-side PassThrough open forever.
 		if n > 0 || fin {
+			state.mu.Lock()
+			stopped := state.Fin
+			state.mu.Unlock()
+			if stopped || ctx.Err() != nil {
+				return
+			}
 			frame, encodeErr := EncodeBinary(BinaryHeader{Type: "stream.data", ConnectionGeneration: t.generation, StreamID: state.ID, Sequence: state.Sequence, Offset: state.Offset, Fin: fin, Lane: "bulk"}, buffer[:n])
 			if encodeErr != nil {
 				return

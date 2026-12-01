@@ -151,7 +151,7 @@ func TestAcceptBinaryZeroByteFinDoesNotSendZeroCreditWindow(t *testing.T) {
 	}
 }
 
-func TestSendFileSendsZeroByteFinForEmptyFile(t *testing.T) {
+func TestSendReaderSendsZeroByteFinForEmptyFile(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "empty")
 	if err != nil {
 		t.Fatal(err)
@@ -203,14 +203,14 @@ func TestSendFileSendsZeroByteFinForEmptyFile(t *testing.T) {
 	state := &streamState{
 		ID:     "stream-empty",
 		Kind:   "download",
-		File:   file,
+		Reader: file,
 		Credit: 0,
 	}
 	state.cond = sync.NewCond(&state.mu)
 	transport.storeStream(state)
 	done := make(chan struct{})
 	go func() {
-		transport.sendFile(state, 0)
+		transport.sendReader(transport.ctx, state, 0)
 		close(done)
 	}()
 	select {
@@ -238,7 +238,7 @@ func TestSendFileSendsZeroByteFinForEmptyFile(t *testing.T) {
 	}
 }
 
-func TestSendFileStopsWhenResetBeforeFirstWindow(t *testing.T) {
+func TestSendReaderStopsWhenResetBeforeFirstWindow(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "blocked-download")
 	if err != nil {
 		t.Fatal(err)
@@ -251,12 +251,12 @@ func TestSendFileStopsWhenResetBeforeFirstWindow(t *testing.T) {
 	}
 
 	transport := &transport{ctx: context.Background(), streams: map[string]*streamState{}}
-	state := &streamState{ID: "stream-reset", Kind: "download", File: file, Credit: 0}
+	state := &streamState{ID: "stream-reset", Kind: "download", Reader: file, Credit: 0}
 	state.cond = sync.NewCond(&state.mu)
 	transport.storeStream(state)
 	done := make(chan struct{})
 	go func() {
-		transport.sendFile(state, 0)
+		transport.sendReader(transport.ctx, state, 0)
 		close(done)
 	}()
 

@@ -24,7 +24,8 @@ import (
 )
 
 const (
-	logLimitBytes = int64(256 << 20)
+	MaxRPCResultBytes = 16 * 1024 * 1024
+	logLimitBytes     = int64(256 << 20)
 	// Reserve ample room for the RPC envelope beneath the 512 KiB gateway limit.
 	processLogReadResultBudget = 128 << 10
 	operationRetention         = 24 * time.Hour
@@ -292,7 +293,7 @@ func (r *Runtime) processStart(ctx context.Context, operationID string, raw json
 		if existing.Manifest.Digest != digest {
 			return nil, rpcError("operation_conflict", "operationId already exists with a different request digest", false)
 		}
-		return existing.resultLocked(true), nil
+		return existing.resultLocked(), nil
 	}
 	operation := &Operation{Manifest: Manifest{
 		OperationID: operationID, WorkspaceID: params.WorkspaceID, Digest: digest,
@@ -392,9 +393,9 @@ func terminalState(state string) bool {
 func (operation *Operation) result() map[string]any {
 	operation.mu.Lock()
 	defer operation.mu.Unlock()
-	return operation.resultLocked(false)
+	return operation.resultLocked()
 }
-func (operation *Operation) resultLocked(includeLogs bool) map[string]any {
+func (operation *Operation) resultLocked() map[string]any {
 	result := map[string]any{"operationId": operation.Manifest.OperationID, "workspaceId": operation.Manifest.WorkspaceID, "state": operation.Manifest.State, "pid": operation.Manifest.PID, "pty": operation.Manifest.PTY, "stdoutEndOffset": operation.Manifest.StdoutEndOffset, "stderrEndOffset": operation.Manifest.StderrEndOffset, "logTruncated": operation.Manifest.LogTruncated, "name": operation.Manifest.Name}
 	if operation.Manifest.ExitCode != nil {
 		result["exitCode"] = *operation.Manifest.ExitCode
@@ -411,9 +412,20 @@ func (r *Runtime) processInspect(operationID string) (any, *RPCError) {
 	_ = r.refreshOperation(operation)
 	result := operation.result()
 	if state, _ := result["state"].(string); state == "exited" {
-		stdout, stderr := r.readLogs(operationID)
-		result["stdout"] = stdout
-		result["stderr"] = stderr
+		result["stdout"], result["stderr"] = "", ""
+		metadata, err := json.Marshal(result)
+		if err != nil {
+			return nil, rpcError("internal_error", "could not encode process metadata", false)
+		}
+		budget := MaxRPCResultBytes - len(metadata)
+		stdoutPath, stderrPath := r.logPaths(operationID)
+		for _, log := range []struct{ field, path string }{{"stdout", stdoutPath}, {"stderr", stderrPath}} {
+			text, failure := readRPCLog(log.path, &budget)
+			if failure != nil {
+				return nil, failure
+			}
+			result[log.field] = text
+		}
 	}
 	return result, nil
 }
@@ -451,8 +463,7 @@ func (r *Runtime) processWait(ctx context.Context, operationID string, raw json.
 		terminal := terminalState(operation.Manifest.State)
 		operation.mu.Unlock()
 		if terminal {
-			result, _ := r.processInspect(operationID)
-			return result, nil
+			return r.processInspect(operationID)
 		}
 		select {
 		case <-ticker.C:
@@ -1052,6 +1063,50 @@ func (r *Runtime) readLogs(id string) (string, string) {
 	stderr, _ := os.ReadFile(stderrPath)
 	return string(stdout), string(stderr)
 }
+
+// Bound captured output before loading it and account for Go JSON escaping
+// before marshaling the reply. The two logs share the remaining result budget.
+func readRPCLog(path string, budget *int) (string, *RPCError) {
+	tooLarge := func() (string, *RPCError) {
+		return "", rpcError("resource_exhausted", "process output exceeds the RPC result limit", false)
+	}
+	if *budget < 0 {
+		return tooLarge()
+	}
+	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fileError(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", fileError(err)
+	}
+	if info.Size() > int64(*budget) {
+		return tooLarge()
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, int64(*budget)+1))
+	if err != nil {
+		return "", fileError(err)
+	}
+	if len(raw) > *budget {
+		return tooLarge()
+	}
+	text := string(raw)
+	for remaining := text; len(remaining) > 0; {
+		size, cost := rpcTextRuneCost(remaining)
+		*budget -= cost
+		if *budget < 0 {
+			return tooLarge()
+		}
+		remaining = remaining[size:]
+	}
+	return text, nil
+}
+
 func (r *Runtime) persistOperation(operation *Operation) error {
 	operation.mu.Lock()
 	data, err := json.MarshalIndent(operation.Manifest, "", "  ")

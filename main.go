@@ -53,7 +53,9 @@ func main() {
 	pair := flag.Bool("pair", false, "create and complete a browser pairing request, then exit")
 	operationWorker := flag.Bool("operation-worker", false, "run one durable native operation worker")
 	operationDir := flag.String("operation-dir", "", "operation journal directory (worker mode)")
+	profileDir := flag.String("profile-dir", "", "device profile directory (overrides NIA_BRIDGE_PROFILE_DIR)")
 	flag.Parse()
+	config.SetProfileDir(*profileDir)
 
 	if *operationWorker {
 		if err := bridgeruntime.RunOperationWorker(*operationDir); err != nil {

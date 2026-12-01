@@ -23,7 +23,9 @@ permissions of the local daemon user.
   an inherited file descriptor. Linux launchers supply a key through the same
   descriptor interface (`NIA_BRIDGE_KEY_FD`). Windows generates and stores a
   user-scoped DPAPI-protected key. Device configuration and status live under
-  `~/.nia/device-bridge/`.
+  `~/.nia/device-bridge/` by default. Hosts can select a profile with
+  `--profile-dir` or `NIA_BRIDGE_PROFILE_DIR`; the CLI flag takes precedence.
+  Pass the same profile to daemon, pairing, reset and uninstall commands.
 
 ## CLI
 

@@ -16,6 +16,7 @@ const (
 var binaryMagic = []byte("NBR2")
 
 type Capabilities struct {
+	RPC     *RPCCapabilities `json:"rpc,omitempty"`
 	Process struct {
 		Exec         bool     `json:"exec"`
 		PTY          bool     `json:"pty"`
@@ -33,6 +34,15 @@ type Capabilities struct {
 	MCP                  *struct {
 		LocalProxy bool `json:"localProxy"`
 	} `json:"mcp,omitempty"`
+}
+
+type RPCCapabilities struct {
+	StreamedResult bool `json:"streamedResult"`
+}
+
+type ResultStream struct {
+	StreamID   string `json:"streamId"`
+	ByteLength int    `json:"byteLength"`
 }
 
 type Limits struct {
@@ -64,6 +74,7 @@ type Frame struct {
 	TimeoutMS            int             `json:"timeoutMs,omitempty"`
 	Params               json.RawMessage `json:"params,omitempty"`
 	OK                   bool            `json:"ok"`
+	ResultStream         *ResultStream   `json:"resultStream,omitempty"`
 	Result               any             `json:"result,omitempty"`
 	Error                *ProtocolError  `json:"error,omitempty"`
 	EventID              string          `json:"eventId,omitempty"`
@@ -132,6 +143,7 @@ func DecodeBinary(raw []byte) (BinaryHeader, []byte, error) {
 
 func DefaultCapabilities() Capabilities {
 	var result Capabilities
+	result.RPC = &RPCCapabilities{StreamedResult: true}
 	result.Process.Exec = true
 	result.Process.PTY = true
 	result.Process.Resize = true

@@ -31,8 +31,19 @@ type Config struct {
 	BridgeSecret string `json:"bridgeSecret,omitempty"`
 }
 
-// Dir stores device state under the current user's Nia profile.
+var profileDir string
+
+// SetProfileDir applies the CLI override before any mode opens the profile.
+func SetProfileDir(path string) { profileDir = path }
+
+// Dir resolves the CLI override, environment, or current user's Nia profile.
 func Dir() (string, error) {
+	if profileDir != "" {
+		return filepath.Abs(profileDir)
+	}
+	if path := os.Getenv("NIA_BRIDGE_PROFILE_DIR"); path != "" {
+		return filepath.Abs(path)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err

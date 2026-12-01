@@ -247,16 +247,7 @@ func readLines(ctx context.Context, raw json.RawMessage) (any, *RPCError) {
 func clipRPCText(text string, raw, escaped int) string {
 	used, wire := 0, 0
 	for used < len(text) {
-		r, size := utf8.DecodeRuneInString(text[used:])
-		cost := size
-		switch {
-		case r == utf8.RuneError && size == 1:
-			cost = 6
-		case strings.ContainsRune(`"\`, r) || r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
-			cost = 2
-		case r < 0x20 || r == '<' || r == '>' || r == '&' || r == 0x2028 || r == 0x2029:
-			cost = 6
-		}
+		size, cost := rpcTextRuneCost(text[used:])
 		if used+size > raw || wire+cost > escaped {
 			break
 		}
@@ -264,4 +255,18 @@ func clipRPCText(text string, raw, escaped int) string {
 		wire += cost
 	}
 	return text[:used]
+}
+
+func rpcTextRuneCost(text string) (int, int) {
+	r, size := utf8.DecodeRuneInString(text)
+	cost := size
+	switch {
+	case r == utf8.RuneError && size == 1:
+		cost = 6
+	case strings.ContainsRune(`"\`, r) || r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
+		cost = 2
+	case r < 0x20 || r == '<' || r == '>' || r == '&' || r == 0x2028 || r == 0x2029:
+		cost = 6
+	}
+	return size, cost
 }
